@@ -461,6 +461,22 @@ static ImageLoader*					sBundleBeingLoaded = NULL;	// hack until OFI is reworked
 static dyld3::SharedCacheLoadInfo	sSharedCacheLoadInfo;
 #endif
 static const char*					sSharedCacheOverrideDir;
+#if defined(DARLING) && __x86_64__
+static const char* sDarlingCacheProbeImages;
+
+static bool darlingCacheProbeSelects(const char* path)
+{
+    const size_t pathLength = strlen(path);
+    for (const char* image = sDarlingCacheProbeImages; image;) {
+        const char* separator = strchr(image, ':');
+        const size_t length = separator ? static_cast<size_t>(separator - image) : strlen(image);
+        if ( length == pathLength && memcmp(image, path, length) == 0 )
+            return true;
+        image = separator ? separator + 1 : nullptr;
+    }
+    return false;
+}
+#endif
        bool							gSharedCacheOverridden = false;
 ImageLoader::LinkContext			gLinkContext;
 bool								gLogAPIs = false;
@@ -3881,8 +3897,12 @@ static ImageLoader* loadPhase5load(const char* path, const char* orgPath, const 
 
 #endif
 
-	if ( findSharedCacheImage() ) {
-		// see if this image in the cache was already loaded via a different path
+	if (
+#if defined(DARLING) && __x86_64__
+         (!sDarlingCacheProbeImages || darlingCacheProbeSelects(path)) &&
+#endif
+         findSharedCacheImage() ) {
+        // see if this image in the cache was already loaded via a different path
 		for (std::vector<ImageLoader*>::iterator it=sAllImages.begin(); it != sAllImages.end(); ++it) {
 			ImageLoader* anImage = *it;
 			if ( (const mach_header*)anImage->machHeader() == shareCacheResults.mhInCache )
@@ -3949,8 +3969,12 @@ static ImageLoader* loadPhase5load(const char* path, const char* orgPath, const 
 				useCache = true;
 			}
 		}
-		if ( useCache ) {
-			const dyld3::MachOFile* cacheDylibMH = (dyld3::MachOFile*)shareCacheResults.mhInCache;
+#if defined(DARLING) && __x86_64__
+        if ( sDarlingCacheProbeImages )
+            useCache = true;
+#endif
+        if ( useCache ) {
+            const dyld3::MachOFile* cacheDylibMH = (dyld3::MachOFile*)shareCacheResults.mhInCache;
 			if ( !cacheDylibMH->loadableIntoProcess((dyld3::Platform)gProcessInfo->platform, path) )
 				throwf("mach-o, but not built for platform %s", dyld3::MachOFile::platformName((dyld3::Platform)gProcessInfo->platform));
 
@@ -7166,10 +7190,28 @@ _main(const macho_header* mainExecutableMH, uintptr_t mainExecutableSlide,
 																		 (gLinkContext.verboseMapping ? &dyld::log : nullptr));
 		}
 	}
+#elif __x86_64__
+    // Opt-in probe for selected dylibs from a user-supplied Intel cache.
+    const char* probeImages = _simple_getenv(envp, "DARLING_DYLD_CACHE_PROBE_IMAGE");
+    if ( !issetugid() && probeImages && probeImages[0] == '/' && sSharedCacheOverrideDir &&
+         gLinkContext.sharedRegionMode == ImageLoader::kUsePrivateSharedRegion ) {
+        checkSharedRegionDisable((dyld3::MachOLoaded*)mainExecutableMH, mainExecutableSlide);
+        if ( gLinkContext.sharedRegionMode == ImageLoader::kUsePrivateSharedRegion ) {
+            mapSharedCache(mainExecutableSlide);
+            if ( sSharedCacheLoadInfo.loadAddress == nullptr ) {
+                const char* reason = sSharedCacheLoadInfo.errorMessage;
+                halt(dyld::mkstringf("Darling Intel cache probe: %s", reason ? reason : "mapping failed"));
+            }
+            sDarlingCacheProbeImages = probeImages;
+            sClosureMode = ClosureMode::Off;
+            dyld::log("Darling Intel cache probe: mapped %s, selecting %s\n",
+                      sSharedCacheLoadInfo.path, sDarlingCacheProbeImages);
+        }
+    }
 #endif // !DARLING
 
 #if !TARGET_OS_SIMULATOR && !defined(DARLING)
-	if ( getpid() == 1 ) {
+    if ( getpid() == 1 ) {
 		// Get the value as set by the boot-args
 		uint64_t commPageValue = 0;
 		size_t commPageValueSize = sizeof(commPageValue);
