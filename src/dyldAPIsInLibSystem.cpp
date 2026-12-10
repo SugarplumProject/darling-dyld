@@ -1688,6 +1688,21 @@ static bool objcImageIsLoaded(const ObjCHeaderOptRO* images, uint16_t imageID, u
 // end objc header table
 
 static const ObjCHeaderOptRO* gObjCHeaderTable = nullptr;
+
+// The selector table of a version 15 cache (macOS 11), which objcOpt() does not return. The libobjc of such a cache
+// needs it: its method lists point at the strings of this table, so a selector that is not looked up here is another one.
+static const objc_opt::objc_stringhash_t* gObjCSelectorsV15 = nullptr;
+
+// Unlike the header table, this one is not in the section: in Big Sur's cache it is 1.6 GB further on. So optLen can't bound it.
+static const objc_opt::objc_stringhash_t* objcSelectorsV15FromOpt(const uint8_t* opt, size_t optLen)
+{
+    if ( (opt == nullptr) || (optLen < 12) )
+        return nullptr;
+    const objc_opt::objc_opt_t* header = (const objc_opt::objc_opt_t*)opt;
+    if ( (header->version != 15) || (header->selopt_offset == 0) )
+        return nullptr;
+    return (const objc_opt::objc_stringhash_t*)(opt + header->selopt_offset);
+}
 //
 // during initialization of libSystem this routine will run
 // and call dyld, registering the helper functions.
@@ -1729,6 +1744,7 @@ void _dyld_initializer()
             size_t optLen = 0;
             const uint8_t* opt = cache->objcOptROContent(&optLen);
             gObjCHeaderTable = objcHeaderTableFromOpt(opt, optLen);
+            gObjCSelectorsV15 = objcSelectorsV15FromOpt(opt, optLen);
         }
     }
 
@@ -2811,6 +2827,11 @@ const char* _dyld_get_objc_selector(const char* selName)
             if (name != nullptr)
                 return name;
         }
+    }
+    if ( gObjCSelectorsV15 != nullptr ) {
+        const uint32_t index = gObjCSelectorsV15->getIndex(selName);
+        if ( index != INDEX_NOT_FOUND )
+            return (const char*)gObjCSelectorsV15 + gObjCSelectorsV15->offsets()[index];
     }
 
     if ( gUseDyld3 )

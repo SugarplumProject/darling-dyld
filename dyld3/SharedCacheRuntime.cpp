@@ -395,6 +395,26 @@ static inline bool cacheRangeContains(uint64_t start, uint64_t length, uint64_t 
     return dyld_cache_range_contains(start, length, address, size);
 }
 
+#if defined(DARLING) && __x86_64__
+// The experimental loader accepts this one Intel cache of Big Sur 11.7.11 without
+// registering its code signature: darlingserver refuses a signature of more than
+// 16 MiB, and this one has 18,989,056 bytes. Recognizes the cache by its exact
+// file size, magic and UUID (189a6052-c484-3fd5-80ef-60e6747735c8).
+static bool matchesPinnedIntelCache(const dyld_cache_header& header, size_t length)
+{
+    static const char expectedMagic[16] = "dyld_v1  x86_64";
+    static const uint8_t expectedUuid[16] = {
+        0x18, 0x9a, 0x60, 0x52, 0xc4, 0x84, 0x3f, 0xd5,
+        0x80, 0xef, 0x60, 0xe6, 0x74, 0x77, 0x35, 0xc8
+    };
+    const bool matches = (length == 2449473536ULL)
+        && (memcmp(header.magic, expectedMagic, sizeof(expectedMagic)) == 0)
+        && (memcmp(header.uuid, expectedUuid, sizeof(expectedUuid)) == 0);
+    dyld::log("Darling Intel cache probe: pinned UUID/size %s\n", matches ? "matched" : "mismatched");
+    return matches;
+}
+#endif
+
 static bool preflightCacheFile(const SharedCacheOptions& options, SharedCacheLoadInfo* results, CacheInfo* info)
 {
     
@@ -498,7 +518,13 @@ static bool preflightCacheFile(const SharedCacheOptions& options, SharedCacheLoa
     siginfo.fs_file_start = 0;  // cache always starts at beginning of file
     siginfo.fs_blob_start = (void*)cache->header.codeSignatureOffset;
     siginfo.fs_blob_size  = (size_t)(cache->header.codeSignatureSize);
-    int result = fcntl(fd, F_ADDFILESIGS_RETURN, &siginfo);
+#if defined(DARLING) && __x86_64__
+    const bool pinnedCache = options.forcePrivate && options.cacheDirOverride
+                          && matchesPinnedIntelCache(cache->header, cacheFileLength);
+#else
+    const bool pinnedCache = false;
+#endif
+    int result = pinnedCache ? 0 : fcntl(fd, F_ADDFILESIGS_RETURN, &siginfo);
     if ( result == -1 ) {
         results->errorMessage = "code signature registration for shared cache failed";
         ::close(fd);
@@ -507,7 +533,7 @@ static bool preflightCacheFile(const SharedCacheOptions& options, SharedCacheLoa
 
     // <rdar://problem/23188073> validate code signature covers entire shared cache
     uint64_t codeSignedLength = siginfo.fs_file_start;
-    if ( codeSignedLength < cache->header.codeSignatureOffset ) {
+    if ( !pinnedCache && codeSignedLength < cache->header.codeSignatureOffset ) {
         results->errorMessage = "code signature does not cover entire shared cache file";
         ::close(fd);
         return false;
@@ -1084,8 +1110,20 @@ static bool mapCachePrivate(const SharedCacheOptions& options, SharedCacheLoadIn
         valid = address >= destination && address - destination <= length
              && size <= length - (address - destination);
     }
+    uint64_t reservationLength = length;
+#if __x86_64__
+    if ( valid ) {
+        reservationLength = 0;
+        for (uint32_t i = 0; i < info.mappingsCount; ++i) {
+            const uint64_t end = info.mappings[i].sms_address - destination + info.mappings[i].sms_size;
+            if ( end > reservationLength )
+                reservationLength = end;
+        }
+    }
+    dyld::log("Darling Intel cache probe: reserving 0x%llx bytes at 0x%llx\n", reservationLength, destination);
+#endif
     DarlingCacheReservation reservation;
-    if ( !valid || !reservation.acquire(destination, length) ) {
+    if ( !valid || !reservation.acquire(destination, reservationLength) ) {
         results->loadAddress = nullptr;
         results->errorMessage = "could not reserve unoccupied private shared cache region";
         ::close(info.fd);
@@ -1144,6 +1182,9 @@ static bool mapCachePrivate(const SharedCacheOptions& options, SharedCacheLoadIn
     return true;
 #else
 
+#if defined(DARLING) && __x86_64__
+    dyld::log("Darling Intel cache probe: mapped cache segments, preparing rebase\n");
+#endif
     // Change __DATA_CONST to read-write for this block
     DyldSharedCache::DataConstScopedWriter patcher(results->loadAddress, mach_task_self(), options.verbose ? &dyld::log : nullptr);
 
@@ -1153,6 +1194,9 @@ static bool mapCachePrivate(const SharedCacheOptions& options, SharedCacheLoadIn
             continue;
         const dyld_cache_slide_info* slideInfoHeader = (const dyld_cache_slide_info*)info.mappings[i].sms_slide_start;
         const uint8_t* mappingPagesStart = (const uint8_t*)info.mappings[i].sms_address;
+#if defined(DARLING) && __x86_64__
+        dyld::log("Darling Intel cache probe: rebasing mapping %d (slide-info v%u)\n", i, slideInfoHeader->version);
+#endif
         success &= rebaseDataPages(options.verbose, slideInfoHeader, mappingPagesStart, info.sharedRegionStart, results);
     }
 
